@@ -41,6 +41,10 @@ interface AiStore {
   clearHistory: () => Promise<boolean>
   sendMessage: (input: AiSendMessageInput) => Promise<boolean>
   cancel: () => Promise<void>
+  /** « Contrôler l'onglet » of this window (never saved). */
+  setControlTab: (enabled: boolean) => Promise<boolean>
+  /** The user's answer to the step waiting in the confirmation card. */
+  confirmAction: (confirmationId: string, allow: boolean) => Promise<void>
 }
 
 export function applyAiStreamEvent(state: AiSidebarState, event: AiStreamEvent): AiSidebarState {
@@ -70,6 +74,12 @@ export function applyAiStreamEvent(state: AiSidebarState, event: AiStreamEvent):
     if (message.id !== id) return message
     if (event.type === 'context' && message.role === 'user') return { ...message, contextTabs: event.tabs }
     if (event.type === 'end') return event.message
+    if (event.type === 'action') {
+      if (message.role !== 'assistant') return message
+      const actions = message.actions ?? []
+      const index = actions.findIndex(({ id }) => id === event.action.id)
+      return { ...message, actions: index === -1 ? [...actions, event.action] : actions.map((action, i) => (i === index ? event.action : action)) }
+    }
     if (event.type !== 'delta' || message.status !== 'streaming') return message
     return {
       ...message,
@@ -228,6 +238,8 @@ export const useAiStore = create<AiStore>((set, get) => {
         set({ sending: false })
       }
     },
-    cancel: async () => { await request(() => window.zak.invoke('ai:cancel')) }
+    cancel: async () => { await request(() => window.zak.invoke('ai:cancel')) },
+    setControlTab: (enabled) => update(() => window.zak.invoke('ai:setControlTab', enabled)),
+    confirmAction: async (confirmationId, allow) => { await request(() => window.zak.invoke('ai:confirmAction', confirmationId, allow)) }
   }
 })

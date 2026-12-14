@@ -9,9 +9,11 @@ import {
   aiProviderBaseUrl,
   buildPromptMessages,
   conversationTitle,
+  createPromptNonce,
   isAiProviderId,
   isSelectableAiProvider,
   type AiMessage,
+  type AiPendingConfirmation,
   type AiProviderConfig,
   type AiProviderId,
   type AiPromptTab,
@@ -20,6 +22,7 @@ import {
   type AiSidebarState,
   type AiStreamEvent,
   type AiSubscriptionStatus,
+  type AiTabAction,
   type AiTabContextRef
 } from '@shared/ai'
 import type { EventChannels } from '@shared/ipc'
@@ -28,8 +31,9 @@ import { periodStart } from '../store/history'
 import type { BrowserWindowHandle } from '../windows/WindowManager'
 import type { AiKeyStore } from './AiKeyStore'
 import { MemoryAiConversationStore, type AiChatRepository } from './AiConversationStore'
-import { extractTabContent, hostOf } from './pageContext'
+import { extractTabContent, hostOf, isExtractableUrl } from './pageContext'
 import { AiProviderError, type ProviderRegistry } from './providers/registry'
+import { TabController } from './tabControl'
 
 /** What the controller needs of the window manager (an interface: unit tests give a fake). */
 export interface AiWindows {
@@ -84,6 +88,10 @@ export class AiController {
   /** The providers whose account was read once already (read when a sidebar first shows them). */
   private readonly authRequested = new Set<AiProviderId>()
   private readonly offAuthChanged: () => void
+  /** « Contrôler l'onglet » of each window: off until turned on there, never saved. */
+  private readonly controlTabs = new Map<number, boolean>()
+  /** The risky step of each window waiting for « Autoriser » / « Refuser ». */
+  private readonly confirmations = new Map<number, { info: AiPendingConfirmation; resolve: (allow: boolean) => void }>()
 
   constructor(private readonly deps: AiControllerDeps) {
     this.extract = deps.extract ?? extractTabContent
@@ -255,8 +263,53 @@ export class AiController {
       conversation,
       streaming: active ? { conversationId: active.conversationId, messageId: active.messageId } : null,
       private: handle.private,
-      keychainAvailable: this.deps.keychainAvailable()
+      keychainAvailable: this.deps.keychainAvailable(),
+      controlTab: this.controlTabs.get(handle.window.id) ?? false,
+      pendingConfirmation: this.confirmations.get(handle.window.id)?.info ?? null
     }
+  }
+
+  /** This window's sidebar gets its state again. */
+  private sendState(handle: BrowserWindowHandle): void {
+    if (!handle.window.isDestroyed()) this.deps.windows.send(handle, 'ai:state', this.state(handle))
+  }
+
+  /** « Contrôler l'onglet », in this window only (never written to config.json). */
+  setControlTab(handle: BrowserWindowHandle, enabled: boolean): AiSidebarState {
+    this.controlTabs.set(handle.window.id, enabled === true)
+    // Turned off while a step waits for the user: that step is refused.
+    if (enabled !== true) this.confirmations.get(handle.window.id)?.resolve(false)
+    this.sendState(handle)
+    return this.state(handle)
+  }
+
+  /** The user's « Autoriser » / « Refuser » for the step shown in this window. */
+  confirmAction(handle: BrowserWindowHandle, confirmationId: string, allow: boolean): void {
+    const pending = this.confirmations.get(handle.window.id)
+    if (pending && pending.info.id === confirmationId) pending.resolve(allow === true)
+  }
+
+  /** Shows a risky step in the window's sidebar and waits for the user (refused if the answer stops). */
+  private requestConfirmation(handle: BrowserWindowHandle, request: Omit<AiPendingConfirmation, 'id'>, signal: AbortSignal): Promise<boolean> {
+    return new Promise((resolve) => {
+      if (signal.aborted || handle.window.isDestroyed()) return resolve(false)
+      const windowId = handle.window.id
+      // One question at a time: an older one still shown is refused.
+      this.confirmations.get(windowId)?.resolve(false)
+      const info: AiPendingConfirmation = { id: crypto.randomUUID(), ...request }
+      const finish = (allow: boolean): void => {
+        signal.removeEventListener('abort', onAbort)
+        if (this.confirmations.get(windowId)?.info.id === info.id) {
+          this.confirmations.delete(windowId)
+          this.sendState(handle)
+        }
+        resolve(allow)
+      }
+      const onAbort = (): void => finish(false)
+      this.confirmations.set(windowId, { info, resolve: finish })
+      signal.addEventListener('abort', onAbort, { once: true })
+      this.sendState(handle)
+    })
   }
 
   /** Every window gets its state again (settings and keys are shared; normal windows share their conversations). */
@@ -395,16 +448,20 @@ export class AiController {
   }
 
   cancel(handle: BrowserWindowHandle): void {
+    this.confirmations.get(handle.window.id)?.resolve(false)
     this.active.get(handle.window.id)?.controller.abort()
   }
 
   /** The window closes: its answer stops; a private window's conversations are gone. */
   windowClosing(handle: BrowserWindowHandle): void {
     const id = handle.window.id
+    this.confirmations.get(id)?.resolve(false)
+    this.confirmations.delete(id)
     this.active.get(id)?.controller.abort()
     this.active.delete(id)
     this.selected.delete(id)
     this.privateSharing.delete(id)
+    this.controlTabs.delete(id)
     if (handle.private) {
       this.privateStores.get(id)?.clearAll()
       this.privateStores.delete(id)
@@ -449,6 +506,7 @@ export class AiController {
     this.selected.set(windowId, conversation.id)
 
     const tabIds = this.contextTabs(handle, input, settings)
+    const controlTabId = this.controlTarget(handle, input, providerId)
     const pending: AiTabContextRef[] = tabIds.map((tabId) => {
       const info = handle.tabs.snapshot(tabId)
       return { tabId, title: info?.title ?? '', url: info?.url ?? '', host: hostOf(info?.url ?? ''), favicon: info?.favicon ?? null, charCount: 0, truncated: false }
@@ -483,8 +541,22 @@ export class AiController {
     this.active.set(windowId, { controller, conversationId: conversation.id, messageId: assistantMessage.id })
     this.emit(handle, { type: 'start', conversationId: conversation.id, userMessage, assistantMessage })
     this.broadcastLike(handle)
-    void this.run(handle, repo, { conversationId: conversation.id, userMessage, assistantMessage, history, tabIds, providerId, model, settings }, controller)
+    void this.run(handle, repo, { conversationId: conversation.id, userMessage, assistantMessage, history, tabIds, controlTabId, providerId, model, settings }, controller)
     return { conversationId: conversation.id, userMessageId: userMessage.id, assistantMessageId: assistantMessage.id }
+  }
+
+  /**
+   * The tab this answer may act in: the one shown, when « Contrôler l'onglet » is on, the provider
+   * is ChatGPT / Codex (the only one with Zak's browser tools) and the tab is a web page.
+   */
+  private controlTarget(handle: BrowserWindowHandle, input: AiSendMessageInput, providerId: AiProviderId): TabId | null {
+    // Only the window's own switch arms it (main-side): the message can turn it off, never on.
+    if (this.controlTabs.get(handle.window.id) !== true || input.controlTab === false || providerId !== 'codex') return null
+    const tabId = handle.tabs.getActiveId()
+    const wc = tabId !== null ? handle.tabs.get(tabId) : undefined
+    // A web page; on the Chrome Web Store the answer is told it cannot act there (tabControl.ts).
+    if (!wc || wc.isDestroyed() || !isExtractableUrl(wc.getURL())) return null
+    return tabId
   }
 
   private emit(handle: BrowserWindowHandle, event: AiStreamEvent): void {
@@ -500,6 +572,7 @@ export class AiController {
       assistantMessage: AiMessage
       history: { role: 'user' | 'assistant'; content: string }[]
       tabIds: TabId[]
+      controlTabId: TabId | null
       providerId: AiProviderId
       model: string
       settings: AiSettings
@@ -523,9 +596,23 @@ export class AiController {
     }
     let status: AiMessage['status'] = 'done'
     let error: string | null = null
+    const actions: AiTabAction[] = []
     try {
-      const tabs = await this.readTabs(handle, job.tabIds, signal)
-      const prompt = buildPromptMessages({ history: job.history, userText: job.userMessage.content, tabs })
+      const nonce = createPromptNonce()
+      const tabControl = this.tabController(handle, job.controlTabId, nonce, (action) => {
+        const index = actions.findIndex(({ id }) => id === action.id)
+        if (index === -1) actions.push(action)
+        else actions[index] = action
+        this.emit(handle, { type: 'action', conversationId, messageId: assistantMessage.id, action })
+      })
+      const [tabs, snapshot] = await Promise.all([this.readTabs(handle, job.tabIds, signal), tabControl?.initialSnapshot(signal) ?? Promise.resolve(null)])
+      const prompt = buildPromptMessages({
+        history: job.history,
+        userText: job.userMessage.content,
+        tabs,
+        nonce,
+        ...(tabControl ? { control: { snapshot: snapshot ?? 'The tab did not answer yet: call page_snapshot.' } } : {})
+      })
       repo.updateMessage(job.userMessage.id, { contextTabs: prompt.tabs })
       this.emit(handle, { type: 'context', conversationId, messageId: job.userMessage.id, tabs: prompt.tabs })
       if (signal.aborted) throw new AiProviderError('cancelled', t('Réponse arrêtée.'))
@@ -536,7 +623,8 @@ export class AiController {
           baseUrl: aiProviderBaseUrl(job.settings, providerId),
           apiKey: this.deps.keys.getKey(providerId, this.origin(job.settings, providerId)),
           model: job.model,
-          messages: prompt.messages
+          messages: prompt.messages,
+          ...(tabControl ? { tools: tabControl.runtime() } : {})
         },
         {
           onDelta: (text, thought) => {
@@ -560,16 +648,46 @@ export class AiController {
       }
     }
     flush()
-    const final: AiMessage = { ...assistantMessage, content, reasoning: reasoning || null, status, error }
+    // The answer is over: a step still waiting for the user is refused.
+    if (this.active.get(handle.window.id)?.controller === controller) this.confirmations.get(handle.window.id)?.resolve(false)
+    // No step stays « running » once the answer is over (stopped: refused; otherwise: failed).
+    for (const [index, action] of actions.entries()) {
+      if (action.status !== 'running') continue
+      const ended: AiTabAction = { ...action, status: status === 'cancelled' ? 'denied' : 'error', detail: action.detail ?? (status === 'cancelled' ? t('Réponse arrêtée.') : t('Action impossible.')) }
+      actions[index] = ended
+      this.emit(handle, { type: 'action', conversationId, messageId: assistantMessage.id, action: ended })
+    }
+    const final: AiMessage = { ...assistantMessage, content, reasoning: reasoning || null, status, error, ...(actions.length > 0 ? { actions: [...actions] } : {}) }
     // The conversation may have been deleted meanwhile: nothing to save then.
     if (repo.getConversation(conversationId)) {
-      repo.updateMessage(assistantMessage.id, { content: final.content, reasoning: final.reasoning, status, error })
+      repo.updateMessage(assistantMessage.id, { content: final.content, reasoning: final.reasoning, status, error, ...(actions.length > 0 ? { actions: final.actions } : {}) })
       repo.updateConversationMeta(conversationId, { updatedAt: Date.now() })
     }
     const active = this.active.get(handle.window.id)
     if (active?.controller === controller) this.active.delete(handle.window.id)
     this.emit(handle, { type: 'end', conversationId, message: final })
     if (!handle.window.isDestroyed()) this.broadcastLike(handle)
+  }
+
+  /** « Contrôler l'onglet »: the browser tools of this answer, locked on the tab shown when it started. */
+  private tabController(handle: BrowserWindowHandle, tabId: TabId | null, nonce: string, onAction: (action: AiTabAction) => void): TabController | null {
+    if (tabId === null) return null
+    const wc = handle.tabs.get(tabId)
+    if (!wc || wc.isDestroyed()) return null
+    const windowId = handle.window.id
+    return new TabController({
+      wc,
+      nonce,
+      isShown: () => !handle.window.isDestroyed() && handle.tabs.getActiveId() === tabId && handle.tabs.get(tabId) === wc,
+      // Turned off mid-answer: the next step is refused.
+      isEnabled: () => this.controlTabs.get(windowId) === true,
+      confirm: (request, signal) => this.requestConfirmation(handle, request, signal),
+      onAction,
+      // After Enter in a page field: the keyboard goes back to the window (the sidebar's composer).
+      restoreFocus: () => {
+        if (!handle.window.isDestroyed()) handle.window.webContents.focus()
+      }
+    })
   }
 
   /** The attached tabs, read side by side (each one 3 s at most). */

@@ -5,8 +5,10 @@ import {
   AI_SIDEBAR_MIN_WIDTH,
   isAiProviderReady,
   type AiMessage,
+  type AiPendingConfirmation,
   type AiProviderConfig,
-  type AiSidebarState
+  type AiSidebarState,
+  type AiTabAction
 } from '@shared/ai'
 import { isWebContextTab } from '@shared/aiMentions'
 import { locale, t } from '@shared/i18n'
@@ -189,6 +191,9 @@ function AiChat({ state, provider, ready, hidden, sending }: {
   const followsTail = useRef(true)
   const conversationId = state.conversation?.id ?? null
   const streaming = state.streaming !== null
+  // « Contrôler l'onglet »: ChatGPT / Codex only (Zak's browser tools), on a web page.
+  const controlAvailable = provider.id === 'codex' && activeTabShareable
+  const controlUnavailableReason = provider.id !== 'codex' ? t('Disponible avec ChatGPT / Codex') : t('Disponible sur une page web')
 
   useLayoutEffect(() => {
     followsTail.current = true
@@ -210,7 +215,7 @@ function AiChat({ state, provider, ready, hidden, sending }: {
 
   async function send(text: string): Promise<boolean> {
     // Use the exact tab IDs in the composer, even if the active tab changes during IPC.
-    const ok = await useAiStore.getState().sendMessage({ text, conversationId, tabIds, includeActiveTab: false })
+    const ok = await useAiStore.getState().sendMessage({ text, conversationId, tabIds, includeActiveTab: false, controlTab: state.controlTab && controlAvailable })
     if (ok) {
       followsTail.current = true
       const scroller = scrollRef.current
@@ -266,8 +271,13 @@ function AiChat({ state, provider, ready, hidden, sending }: {
           )}
         </div>
       </div>
+      {state.pendingConfirmation && <ConfirmCard key={state.pendingConfirmation.id} confirmation={state.pendingConfirmation} />}
       <AiComposer
         tabs={orderedTabs}
+        controlTab={state.controlTab}
+        controlAvailable={controlAvailable}
+        controlUnavailableReason={controlUnavailableReason}
+        setControlTab={(on) => { void useAiStore.getState().setControlTab(on) }}
         activeTab={activeTab}
         activeTabShareable={activeTabShareable}
         includeActiveTab={includeActiveTab}
@@ -335,6 +345,64 @@ function SetupBanner({ provider }: { provider: AiProviderConfig }): JSX.Element 
   )
 }
 
+/** A risky step of « Contrôler l'onglet » waiting for the user. */
+function ConfirmCard({ confirmation }: { confirmation: AiPendingConfirmation }): JSX.Element {
+  const [busy, setBusy] = useState(false)
+  const answer = (allow: boolean): void => {
+    setBusy(true)
+    void useAiStore.getState().confirmAction(confirmation.id, allow).finally(() => setBusy(false))
+  }
+  return (
+    <section
+      role="alertdialog"
+      aria-labelledby="ai-confirm-title"
+      aria-describedby="ai-confirm-reason"
+      data-testid="ai-confirm-card"
+      className="mx-3 mb-1 shrink-0 rounded-xl border border-iris bg-iris-bg px-3 py-2.5 text-iris-text"
+    >
+      <p id="ai-confirm-title" className="flex items-start gap-1.5 text-[12px] font-semibold">
+        <ToolIcon name="shield-alert" size={15} className="mt-px" />
+        <span className="min-w-0 break-words">{t('L’assistant veut : {action}', { action: confirmation.summary })}</span>
+      </p>
+      <p id="ai-confirm-reason" className="mt-1 text-[11px] leading-snug">{confirmation.reason}</p>
+      {confirmation.target && <p className="mt-1 truncate font-mono text-[11px]" title={confirmation.target}>{confirmation.target}</p>}
+      <div className="mt-2 flex gap-1.5">
+        <ToolButton kind="primary" testId="ai-confirm-allow" disabled={busy} onClick={() => answer(true)}>{t('Autoriser')}</ToolButton>
+        <ToolButton kind="ghost" testId="ai-confirm-deny" disabled={busy} onClick={() => answer(false)}>{t('Refuser')}</ToolButton>
+      </div>
+    </section>
+  )
+}
+
+const ACTION_ICONS: Record<AiTabAction['status'], 'loader-circle' | 'check' | 'shield-x' | 'triangle-alert'> = {
+  running: 'loader-circle',
+  done: 'check',
+  denied: 'shield-x',
+  error: 'triangle-alert'
+}
+
+/** The steps the assistant took in the tab for this answer. */
+function ActionList({ actions }: { actions: AiTabAction[] }): JSX.Element {
+  return (
+    <ol aria-label={t('Actions dans l’onglet')} data-testid="ai-action-list" className="mb-2 flex flex-col gap-1">
+      {actions.map((action) => (
+        <li
+          key={action.id}
+          data-testid="ai-action"
+          data-status={action.status}
+          title={action.detail ? action.summary + ' · ' + action.detail : action.summary}
+          className={'flex w-fit max-w-full items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] ' +
+            (action.status === 'denied' || action.status === 'error' ? 'bg-raised text-pink-button' : 'bg-iris-bg text-iris-text')}
+        >
+          <ToolIcon name={ACTION_ICONS[action.status]} size={12} className={action.status === 'running' ? 'motion-safe:animate-spin' : ''} />
+          <span className="min-w-0 truncate">{action.summary}</span>
+          {action.detail && <span className="min-w-0 truncate text-cream-sub">· {action.detail}</span>}
+        </li>
+      ))}
+    </ol>
+  )
+}
+
 const ChatMessage = memo(function ChatMessage({ message }: { message: AiMessage }): JSX.Element {
   if (message.role === 'user') {
     return (
@@ -364,6 +432,7 @@ const ChatMessage = memo(function ChatMessage({ message }: { message: AiMessage 
 
   return (
     <article aria-label={t('Réponse de l’assistant')} className="min-w-0 text-[13px] leading-relaxed">
+      {message.actions && message.actions.length > 0 && <ActionList actions={message.actions} />}
       <MarkdownMessage content={message.content} reasoning={message.reasoning} />
       {message.status === 'streaming' && (
         <p role="status" className="mt-2 flex items-center gap-1.5 text-[11px] text-cream-sub">

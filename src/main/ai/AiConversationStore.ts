@@ -1,17 +1,20 @@
 import {
   isAiProviderId,
+  isAiTabToolName,
   type AiConversation,
   type AiConversationSummary,
   type AiMessage,
   type AiMessageRole,
   type AiMessageStatus,
   type AiProviderId,
+  type AiTabAction,
+  type AiTabActionStatus,
   type AiTabContextRef
 } from '@shared/ai'
 import type { Db } from '../store/db'
 
 export type AiConversationPatch = Partial<Pick<AiConversationSummary, 'title' | 'providerId' | 'model' | 'updatedAt'>>
-export type AiMessagePatch = Partial<Pick<AiMessage, 'content' | 'reasoning' | 'contextTabs' | 'status' | 'error'>>
+export type AiMessagePatch = Partial<Pick<AiMessage, 'content' | 'reasoning' | 'contextTabs' | 'status' | 'error' | 'actions'>>
 
 /**
  * Where a window's assistant conversations live: SQLite for normal windows, memory for a private
@@ -58,6 +61,7 @@ interface MessageRow {
   status: string
   error: string | null
   created_at: number
+  actions: string | null
 }
 
 const toSummary = (r: ConversationRow): AiConversationSummary => ({
@@ -78,19 +82,57 @@ function parseTabs(json: string): AiTabContextRef[] {
   }
 }
 
-const toMessage = (r: MessageRow): AiMessage => ({
-  id: r.id,
-  conversationId: r.conversation_id,
-  role: MESSAGE_ROLES.includes(r.role as AiMessageRole) ? (r.role as AiMessageRole) : 'assistant',
-  content: r.content,
-  reasoning: r.reasoning,
-  contextTabs: parseTabs(r.context_tabs),
-  providerId: r.provider_id !== null && isAiProviderId(r.provider_id) ? r.provider_id : null,
-  model: r.model,
-  status: MESSAGE_STATUSES.includes(r.status as AiMessageStatus) ? (r.status as AiMessageStatus) : 'done',
-  error: r.error,
-  createdAt: r.created_at
-})
+const ACTION_STATUSES: readonly AiTabActionStatus[] = ['running', 'done', 'denied', 'error']
+const MAX_STORED_ACTIONS = 50
+
+/**
+ * The steps saved with an answer, checked: anything malformed is dropped, and a step saved
+ * « running » (Zak quit mid-answer) is shown as failed, never as still going.
+ */
+export function parseActions(json: string | null): AiTabAction[] | null {
+  if (!json) return null
+  let value: unknown
+  try {
+    value = JSON.parse(json)
+  } catch {
+    return null
+  }
+  if (!Array.isArray(value)) return null
+  const actions = value.slice(0, MAX_STORED_ACTIONS).flatMap((item): AiTabAction[] => {
+    if (typeof item !== 'object' || item === null) return []
+    const a = item as Record<string, unknown>
+    if (typeof a['id'] !== 'string' || !isAiTabToolName(a['tool']) || typeof a['summary'] !== 'string') return []
+    const status = ACTION_STATUSES.includes(a['status'] as AiTabActionStatus) ? (a['status'] as AiTabActionStatus) : 'error'
+    return [
+      {
+        id: a['id'].slice(0, 100),
+        tool: a['tool'],
+        summary: a['summary'].slice(0, 300),
+        status: status === 'running' ? 'error' : status,
+        ...(typeof a['detail'] === 'string' ? { detail: a['detail'].slice(0, 300) } : {})
+      }
+    ]
+  })
+  return actions.length > 0 ? actions : null
+}
+
+const toMessage = (r: MessageRow): AiMessage => {
+  const actions = parseActions(r.actions)
+  return {
+    id: r.id,
+    conversationId: r.conversation_id,
+    role: MESSAGE_ROLES.includes(r.role as AiMessageRole) ? (r.role as AiMessageRole) : 'assistant',
+    content: r.content,
+    reasoning: r.reasoning,
+    contextTabs: parseTabs(r.context_tabs),
+    providerId: r.provider_id !== null && isAiProviderId(r.provider_id) ? r.provider_id : null,
+    model: r.model,
+    status: MESSAGE_STATUSES.includes(r.status as AiMessageStatus) ? (r.status as AiMessageStatus) : 'done',
+    error: r.error,
+    createdAt: r.created_at,
+    ...(actions ? { actions } : {})
+  }
+}
 
 /** Normal windows: the conversations survive a restart (migration 13). */
 export class SqliteAiConversationStore implements AiChatRepository {
@@ -167,7 +209,8 @@ export class SqliteAiConversationStore implements AiChatRepository {
       ['reasoning', patch.reasoning],
       ['context_tabs', patch.contextTabs && JSON.stringify(patch.contextTabs)],
       ['status', patch.status],
-      ['error', patch.error]
+      ['error', patch.error],
+      ['actions', patch.actions && (patch.actions.length > 0 ? JSON.stringify(patch.actions) : null)]
     ]
     const given = columns.filter(([, value]) => value !== undefined)
     if (given.length === 0) return

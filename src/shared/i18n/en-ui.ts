@@ -963,4 +963,10 @@ export const EN_UI: Record<string, string> = {
   '{n} pages à partager': '{n} pages to share',
   'Échec de la copie': 'Couldn’t copy',
   'Écris ta question': 'Write your question',
+  'Contrôler l’onglet': 'Control tab',
+  'Laisser l’assistant cliquer, écrire et naviguer dans l’onglet affiché': 'Let the assistant click, type and navigate in the tab shown',
+  'Disponible avec ChatGPT / Codex': 'Available with ChatGPT / Codex',
+  'Disponible sur une page web': 'Available on a web page',
+  'L’assistant veut : {action}': 'The assistant wants to: {action}',
+  'Actions dans l’onglet': 'Actions in the tab'
 }

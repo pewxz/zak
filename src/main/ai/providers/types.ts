@@ -13,6 +13,29 @@ export interface AiStreamRequest {
   model: string
   messages: AiChatTurn[]
   maxTokens?: number
+  /** Control tab mode (Codex only): the browser tools the model may call during this turn. */
+  tools?: AiToolRuntime
+}
+
+/** A tool the model may call (Codex `dynamicTools`). */
+export interface AiDynamicTool {
+  name: string
+  description: string
+  /** JSON Schema of its arguments. */
+  inputSchema: unknown
+}
+
+/** What a tool call answers the model. */
+export interface AiToolResult {
+  success: boolean
+  text: string
+}
+
+/** The tools of one turn and how to run them (Zak's TabController). */
+export interface AiToolRuntime {
+  tools: AiDynamicTool[]
+  /** Runs one call; never throws (a failure is a result with `success: false`). */
+  call(name: string, args: unknown, signal: AbortSignal): Promise<AiToolResult>
 }
 
 export interface AiStreamCallbacks {

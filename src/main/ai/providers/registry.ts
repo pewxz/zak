@@ -14,6 +14,7 @@ import {
   type AiProviderAdapter,
   type AiStreamCallbacks,
   type AiSubscriptionAdapter,
+  type AiToolRuntime,
   type FetchFn
 } from './types'
 
@@ -209,13 +210,25 @@ export class ProviderRegistry {
     return baseUrl
   }
 
-  async streamChat(target: AiCallTarget & { model: string; messages: AiChatTurn[]; maxTokens?: number }, callbacks: AiStreamCallbacks, signal: AbortSignal): Promise<void> {
+  async streamChat(
+    target: AiCallTarget & { model: string; messages: AiChatTurn[]; maxTokens?: number; tools?: AiToolRuntime },
+    callbacks: AiStreamCallbacks,
+    signal: AbortSignal
+  ): Promise<void> {
     const baseUrl = this.prepare(target)
     if (target.model.trim() === '' || target.model.trim().startsWith('-')) throw new AiProviderError('config', t('Choisis un modèle pour {provider}.', { provider: target.providerName }))
     try {
       await this.ensureSignedIn(target)
       await this.adapters[target.providerId].streamChat(
-        { baseUrl, apiKey: target.apiKey, model: target.model.trim(), messages: target.messages, maxTokens: target.maxTokens },
+        {
+          baseUrl,
+          apiKey: target.apiKey,
+          model: target.model.trim(),
+          messages: target.messages,
+          maxTokens: target.maxTokens,
+          // Only Codex can call Zak's browser tools: no other adapter is ever given them.
+          ...(target.tools && this.adapters[target.providerId].kind === 'codex' ? { tools: target.tools } : {})
+        },
         callbacks,
         signal
       )

@@ -8,10 +8,10 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { AI_PROVIDERS } from '../../src/shared/ai'
 import { setLang } from '../../src/shared/i18n'
 import { buildCliEnv, ensureSandboxDir, formatConversationForCli, resolveAppCli, resolveCliBinary, spawnCommand } from '../../src/main/ai/providers/cliBin'
-import { CODEX_LOCKDOWN_ARGS, createCodexAdapter, type SpawnFn } from '../../src/main/ai/providers/codex'
+import { CODEX_CONTROL_LOCKDOWN_ARGS, CODEX_LOCKDOWN_ARGS, createCodexAdapter, type SpawnFn } from '../../src/main/ai/providers/codex'
 import { createGeminiCliAdapter } from '../../src/main/ai/providers/geminiCli'
 import { AiProviderError, ProviderRegistry } from '../../src/main/ai/providers/registry'
-import type { AiChatTurn, AiProviderAdapter } from '../../src/main/ai/providers/types'
+import type { AiChatTurn, AiProviderAdapter, AiToolRuntime } from '../../src/main/ai/providers/types'
 
 setLang('fr')
 
@@ -556,6 +556,166 @@ describe('Codex subscription adapter', () => {
     await tick()
     hanging.children[0]!.exit(1)
     await expect(pending).rejects.toMatchObject({ name: 'AiStreamError' })
+  })
+
+  describe('control tab (dynamicTools)', () => {
+    const tools = (call: AiToolRuntime['call']): AiToolRuntime => ({
+      tools: [
+        { name: 'page_snapshot', description: 'Read the tab', inputSchema: { type: 'object', properties: {} } },
+        { name: 'page_click', description: 'Click', inputSchema: { type: 'object', properties: { ref: { type: 'string' } }, required: ['ref'] } }
+      ],
+      call
+    })
+    /** The JSON-RPC answers Zak wrote to the server (not its requests). */
+    const answers = (child: FakeChild): Record<string, unknown>[] =>
+      child.written.split('\n').filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>).filter((m) => !('method' in m))
+    const toolCall = (id: string, threadId: string, tool: string, args: unknown, turnId = 'tu-c') => ({
+      id,
+      method: 'item/tool/call',
+      params: { threadId, turnId, callId: 'call-' + id, namespace: null, tool, arguments: args }
+    })
+
+    it('keeps the read-only server as it was: code mode off, no dynamic tool', async () => {
+      expect(CODEX_LOCKDOWN_ARGS).toContain('features.code_mode_host=false')
+      // The control server: the same lockdown, only code mode (which runs dynamic tools) left on.
+      expect(CODEX_CONTROL_LOCKDOWN_ARGS).not.toContain('features.code_mode_host=false')
+      expect(CODEX_LOCKDOWN_ARGS.filter((arg) => arg !== 'features.code_mode_host=false' && arg !== '-c')).toEqual(CODEX_CONTROL_LOCKDOWN_ARGS.filter((arg) => arg !== '-c'))
+      for (const flag of ['web_search="disabled"', 'features.shell_tool=false', 'features.unified_exec=false', 'features.apps=false', 'features.plugins=false', 'features.hooks=false', 'features.browser_use=false', 'features.computer_use=false', 'features.image_generation=false', 'features.view_image=false', 'features.sleep_tool=false', 'features.multi_agent=false']) {
+        expect(CODEX_CONTROL_LOCKDOWN_ARGS, flag).toContain(flag)
+      }
+    })
+
+    it('runs a control turn on its own server: experimental API, dynamicTools, tool calls answered', async () => {
+      let fakeChild: FakeChild | null = null
+      const fake = fakeCodex((method, _p, _id, child) => {
+        if (method === 'config/read') return { config: { mcp_servers: { github: {} } } }
+        if (method === 'thread/start') return { thread: { id: 'th-c' } }
+        if (method === 'turn/start') {
+          fakeChild = child
+          setTimeout(() => {
+            child.send({ method: 'item/started', params: { threadId: 'th-c', turnId: 'tu-c', item: { type: 'dynamicToolCall', id: 'd1', tool: 'page_click' } } })
+            // Another thread, an unknown tool, and an approval: all refused.
+            child.send(toolCall('x-other', 'th-other', 'page_click', { ref: 'e1' }))
+            child.send(toolCall('x-shell', 'th-c', 'shell', { command: 'rm -rf /' }))
+            child.send({ id: 'x-approval', method: 'item/commandExecution/requestApproval', params: { threadId: 'th-c', command: 'ls' } })
+            child.send(toolCall('srv-1', 'th-c', 'page_click', { ref: 'e1' }))
+          }, 1)
+          return { turn: { id: 'tu-c' } }
+        }
+        return {}
+      })
+      const sandboxDir = tempDir()
+      const codex = createCodexAdapter({ spawn: fake.spawn, resolveBin: () => '/bin/codex', sandboxDir })
+      const calls: { name: string; args: unknown }[] = []
+      let text = ''
+      await codex.streamChat(
+        {
+          baseUrl: '',
+          apiKey: null,
+          model: 'm',
+          messages: codexTurns,
+          tools: tools(async (name, args) => {
+            calls.push({ name, args })
+            setTimeout(() => {
+              fakeChild!.send({ method: 'item/completed', params: { threadId: 'th-c', turnId: 'tu-c', item: { type: 'dynamicToolCall', id: 'd1' } } })
+              fakeChild!.send({ method: 'item/agentMessage/delta', params: { threadId: 'th-c', turnId: 'tu-c', itemId: 'a', delta: 'Done.' } })
+              fakeChild!.send({ method: 'turn/completed', params: { threadId: 'th-c', turn: { id: 'tu-c', status: 'completed' } } })
+            }, 1)
+            return { success: true, text: 'Clicked e1.' }
+          })
+        },
+        { onDelta: (t) => { text += t } },
+        signal()
+      )
+      expect(text).toBe('Done.')
+      expect(calls).toEqual([{ name: 'page_click', args: { ref: 'e1' } }])
+      expect(fake.spawns).toHaveLength(1)
+      expect(fake.spawns[0]).toMatchObject({ args: CODEX_CONTROL_LOCKDOWN_ARGS, cwd: sandboxDir })
+      expect(fake.received[0]!.params).toMatchObject({ capabilities: { experimentalApi: true, requestAttestation: false } })
+      const thread = fake.received.find((r) => r.method === 'thread/start')!.params
+      expect(thread).toMatchObject({ ephemeral: true, approvalPolicy: 'on-request', sandbox: 'read-only', config: { mcp_servers: { github: { enabled: false } } } })
+      expect(thread['dynamicTools']).toEqual([
+        { type: 'function', name: 'page_snapshot', description: 'Read the tab', inputSchema: { type: 'object', properties: {} } },
+        { type: 'function', name: 'page_click', description: 'Click', inputSchema: { type: 'object', properties: { ref: { type: 'string' } }, required: ['ref'] } }
+      ])
+      const written = answers(fakeChild!)
+      const refusal = { code: -32601, message: 'Not supported by Zak.' }
+      expect(written.find((m) => m['id'] === 'x-other')).toEqual({ id: 'x-other', error: refusal })
+      expect(written.find((m) => m['id'] === 'x-shell')).toEqual({ id: 'x-shell', error: refusal })
+      expect(written.find((m) => m['id'] === 'x-approval')).toEqual({ id: 'x-approval', error: refusal })
+      expect(written.find((m) => m['id'] === 'srv-1')).toEqual({
+        id: 'srv-1',
+        result: { success: true, contentItems: [{ type: 'inputText', text: 'Clicked e1.' }] }
+      })
+      expect(fake.methods()).not.toContain('turn/interrupt')
+    })
+
+    it('still stops a control turn that starts any other tool', async () => {
+      const fake = fakeCodex((method, _p, _id, child) => {
+        if (method === 'thread/start') return { thread: { id: 'th-x' } }
+        if (method === 'turn/start') {
+          setTimeout(() => child.send({ method: 'item/started', params: { threadId: 'th-x', turnId: 'tu-x', item: { type: 'commandExecution', id: 'c' } } }), 1)
+          return { turn: { id: 'tu-x' } }
+        }
+        return {}
+      })
+      const codex = createCodexAdapter({ spawn: fake.spawn, resolveBin: () => '/bin/codex', sandboxDir: tempDir() })
+      await expect(codex.streamChat({ baseUrl: '', apiKey: null, model: 'm', messages: codexTurns, tools: tools(async () => ({ success: true, text: '' })) }, { onDelta: () => {} }, signal())).rejects.toMatchObject({
+        detail: expect.stringMatching(/only answers with text/)
+      })
+    })
+
+    it('never times the turn out while a tool waits for the user', async () => {
+      let fakeChild: FakeChild | null = null
+      const fake = fakeCodex((method, _p, _id, child) => {
+        if (method === 'thread/start') return { thread: { id: 'th-w' } }
+        if (method === 'turn/start') {
+          fakeChild = child
+          setTimeout(() => child.send(toolCall('srv-w', 'th-w', 'page_click', { ref: 'e2' }, 'tu-w')), 1)
+          return { turn: { id: 'tu-w' } }
+        }
+        return {}
+      })
+      const codex = createCodexAdapter({ spawn: fake.spawn, resolveBin: () => '/bin/codex', sandboxDir: tempDir(), turnTimeoutMs: 30 })
+      await codex.streamChat(
+        {
+          baseUrl: '',
+          apiKey: null,
+          model: 'm',
+          messages: codexTurns,
+          tools: tools(async () => {
+            // The user takes 4 × the turn's silence limit to click « Autoriser ».
+            await new Promise((r) => setTimeout(r, 120))
+            setTimeout(() => fakeChild!.send({ method: 'turn/completed', params: { threadId: 'th-w', turn: { id: 'tu-w', status: 'completed' } } }), 1)
+            return { success: false, text: 'The user denied this action.' }
+          })
+        },
+        { onDelta: () => {} },
+        signal()
+      )
+      expect(answers(fakeChild!).find((m) => m['id'] === 'srv-w')).toMatchObject({ result: { success: false, contentItems: [{ type: 'inputText', text: 'The user denied this action.' }] } })
+    })
+
+    it('starts the control server only when asked, and stops both on dispose', async () => {
+      const fake = fakeCodex((method, _p, _id, child) => {
+        if (method === 'account/read') return { account: null }
+        if (method === 'thread/start') return { thread: { id: 'th-d' } }
+        if (method === 'turn/start') {
+          setTimeout(() => child.send({ method: 'turn/completed', params: { threadId: 'th-d', turn: { id: 't', status: 'completed' } } }), 1)
+          return { turn: { id: 't' } }
+        }
+        return {}
+      })
+      const codex = createCodexAdapter({ spawn: fake.spawn, resolveBin: () => '/bin/codex', sandboxDir: tempDir() })
+      await codex.getAuthStatus()
+      await codex.streamChat({ baseUrl: '', apiKey: null, model: 'm', messages: codexTurns }, { onDelta: () => {} }, signal())
+      expect(fake.spawns.map((s) => s.args)).toEqual([CODEX_LOCKDOWN_ARGS])
+      expect(fake.received.find((r) => r.method === 'thread/start')!.params).not.toHaveProperty('dynamicTools')
+      await codex.streamChat({ baseUrl: '', apiKey: null, model: 'm', messages: codexTurns, tools: tools(async () => ({ success: true, text: '' })) }, { onDelta: () => {} }, signal())
+      expect(fake.spawns.map((s) => s.args)).toEqual([CODEX_LOCKDOWN_ARGS, CODEX_CONTROL_LOCKDOWN_ARGS])
+      codex.dispose!()
+      expect(fake.children.map((c) => c.killed)).toEqual([['SIGTERM'], ['SIGTERM']])
+    })
   })
 
   it('stops the warm server on dispose', async () => {

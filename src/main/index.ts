@@ -353,6 +353,8 @@ function registerIpc({ windows, sidebar, favorites, history, settings, find, zoo
   handle('ai:clearHistory', (e) => ai.clearHistory(windowOf(e)))
   handle('ai:sendMessage', (e, input) => ai.sendMessage(windowOf(e), input))
   handle('ai:cancel', (e) => ai.cancel(windowOf(e)))
+  handle('ai:setControlTab', (e, enabled) => ai.setControlTab(windowOf(e), enabled))
+  handle('ai:confirmAction', (e, id, allow) => ai.confirmAction(windowOf(e), id, allow))
 }
 
 // The screen recorder's « Son de l'ordinateur » on macOS: system audio through ScreenCaptureKit.

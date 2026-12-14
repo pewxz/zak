@@ -19,6 +19,11 @@ interface ComposerProps {
   activeTab: TabInfo | undefined
   activeTabShareable: boolean
   includeActiveTab: boolean
+  /** « Contrôler l'onglet » armed, and whether it can be (ChatGPT / Codex on a web page). */
+  controlTab: boolean
+  controlAvailable: boolean
+  controlUnavailableReason: string
+  setControlTab: (on: boolean) => void
   mentionedTabs: TabInfo[]
   attachmentCount: number
   setIncludeActiveTab: (on: boolean) => void
@@ -195,6 +200,20 @@ export function AiComposer(props: ComposerProps): JSX.Element {
           <AiTabIcon favicon={activeTab?.favicon ?? null} />
           <span className="min-w-0 truncate">{props.activeTabShareable ? activeTitle : activeLabel}</span>
           {props.activeTabShareable && <ToolIcon name={includeActiveTab ? 'check' : 'circle'} size={12} />}
+        </button>
+        <button
+          type="button"
+          data-testid="ai-control-tab-toggle"
+          aria-pressed={props.controlTab && props.controlAvailable}
+          aria-label={t('Contrôler l’onglet')}
+          title={props.controlAvailable ? t('Laisser l’assistant cliquer, écrire et naviguer dans l’onglet affiché') : props.controlUnavailableReason}
+          disabled={!props.controlAvailable}
+          onClick={() => props.setControlTab(!props.controlTab)}
+          className={'flex min-h-[26px] shrink-0 items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium transition-colors disabled:cursor-default disabled:border-cream-edge disabled:bg-raised disabled:text-cream-sub ' +
+            (props.controlTab && props.controlAvailable ? 'border-iris bg-iris text-iris-ink' : 'border-cream-edge bg-raised text-cream-sub enabled:hover:bg-field')}
+        >
+          <ToolIcon name="mouse-pointer-click" size={13} />
+          <span>{t('Contrôler l’onglet')}</span>
         </button>
         {mentionedTabs.filter(({ id }) => !(includeActiveTab && id === activeTab?.id)).map((tab) => (
           <span key={tab.id} data-testid="ai-context-pill" className="flex min-h-[26px] max-w-full items-center gap-1.5 rounded-full border border-cream-edge bg-iris-bg pl-2 text-[11px] text-iris-text">

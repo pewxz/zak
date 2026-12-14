@@ -1162,4 +1162,74 @@ describe('AiController', () => {
     const { controller, windowHandle } = setup()
     expect(() => controller.sendMessage(windowHandle(1, false), { text: '   ', conversationId: null, tabIds: [] })).toThrow('Écris une question.')
   })
+
+  it('lets ChatGPT / Codex act in the shown web tab only once « Contrôler l’onglet » is on, asking before a risky step', async () => {
+    const results: string[] = []
+    const script: Script = async (request, onDelta, signal) => {
+      if (request.tools) results.push((await request.tools.call('page_click', { ref: 'e1' }, signal)).text)
+      onDelta('Fait.')
+    }
+    const { controller, windowHandle, ended, codex, gemini, streamEvents } = setup(script)
+    const win = windowHandle(1, false)
+    const clicks: unknown[] = []
+    // The shown tab (10): a web page with a « Delete » button.
+    const wc = {
+      isDestroyed: () => false,
+      getURL: () => 'https://mail.example.test/inbox',
+      getZoomFactor: () => 1,
+      isLoading: () => false,
+      executeJavaScriptInIsolatedWorld: async (_world: number, [script]: { code: string }[]) => {
+        const kind = /\/\*zak:(\w+)\*\//.exec(script!.code)?.[1]
+        if (kind === 'snapshot') return { url: 'https://mail.example.test/inbox', title: 'Inbox', total: 1, elements: [{ ref: 'e1', kind: 'button', label: 'Delete', states: [] }], text: 'Inbox' }
+        if (kind === 'inspect') return { found: true, token: 1, tag: 'button', type: 'button', label: 'Delete', allLabels: 'Delete', visible: true }
+        if (kind === 'prepare') return { found: true, hit: true, x: 10, y: 10 }
+        return null
+      },
+      sendInputEvent: (event: unknown) => void clicks.push(event),
+      loadURL: async () => {},
+      focus: () => {},
+      navigationHistory: { canGoBack: () => false, goBack: () => {} },
+      once: () => undefined,
+      removeListener: () => undefined
+    }
+    const tabs = win.tabs as unknown as { get: (id: number) => unknown }
+    const plain = tabs.get
+    tabs.get = (id: number) => (id === 10 ? wc : plain(id))
+
+    // Off by default: no tool at all.
+    expect(controller.state(win)).toMatchObject({ controlTab: false, pendingConfirmation: null })
+    controller.sendMessage(win, { text: 'Supprime ce mail', conversationId: null, tabIds: [] })
+    await ended(1)
+    expect(codex.requests[0]!.tools).toBeUndefined()
+
+    expect(controller.setControlTab(win, true).controlTab).toBe(true)
+    const started = controller.sendMessage(win, { text: 'Supprime ce mail', conversationId: null, tabIds: [] })
+    for (let i = 0; i < 100 && !controller.state(win).pendingConfirmation; i++) await flush()
+    const pending = controller.state(win).pendingConfirmation!
+    expect(pending).toMatchObject({ tool: 'page_click', summary: 'Clic sur « Delete »', target: 'Delete' })
+    const request = codex.requests[1]!
+    expect(request.tools!.tools.map((tool) => tool.name)).toContain('page_click')
+    expect(request.messages[0]!.content).toContain('CONTROL TAB MODE')
+    expect(request.messages.at(-1)!.content).toMatch(/Current snapshot of the tab you control[\s\S]*\[e1\] button "Delete"/)
+    // A wrong id changes nothing; « Refuser » ends the step without clicking.
+    controller.confirmAction(win, 'nope', true)
+    expect(controller.state(win).pendingConfirmation).not.toBeNull()
+    controller.confirmAction(win, pending.id, false)
+    const end = await ended(1, 2)
+    expect(controller.state(win).pendingConfirmation).toBeNull()
+    expect(clicks).toEqual([])
+    expect(results).toEqual([expect.stringMatching(/user denied/)])
+    expect(end.message.actions).toEqual([expect.objectContaining({ tool: 'page_click', status: 'denied' })])
+    expect(streamEvents(1).filter((e) => e.type === 'action').map((e) => (e as AiStreamEvent & { type: 'action' }).action.status)).toEqual(['running', 'denied'])
+    // Kept with the answer (SQLite).
+    expect(controller.state(win).conversation!.messages.find((m) => m.id === started.assistantMessageId)!.actions).toEqual(end.message.actions)
+
+    // Gemini has no browser tools.
+    controller.setSettings(win, { activeProviderId: 'gemini' })
+    controller.sendMessage(win, { text: 'Supprime ce mail', conversationId: null, tabIds: [] })
+    await ended(1, 3)
+    expect(gemini.requests[0]!.tools).toBeUndefined()
+    controller.windowClosing(win)
+    expect(controller.state(win).controlTab).toBe(false)
+  })
 })

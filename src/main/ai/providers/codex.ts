@@ -2,7 +2,7 @@ import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:c
 import type { AiSubscriptionStatus } from '@shared/ai'
 import { t } from '@shared/i18n'
 import { buildCliEnv, ensureSandboxDir, formatConversationForCli, resolveAppCli, spawnCommand } from './cliBin'
-import { AiProviderError, AiStreamError, type AiSubscriptionAdapter } from './types'
+import { AiProviderError, AiStreamError, type AiSubscriptionAdapter, type AiToolRuntime } from './types'
 
 export type SpawnFn = (command: string, args: string[], options: SpawnOptions) => ChildProcess
 
@@ -27,11 +27,11 @@ export interface CodexAdapterOptions {
 }
 
 /**
- * Everything that lets Codex act, turned off for the whole app-server: shell and exec tools,
- * web search, apps, plugins, hooks (`~/.codex/hooks.json`), browser and computer use, images,
- * sub-agents… Zak's assistant only reads what Zak puts in the prompt and writes text.
+ * Everything that lets Codex act on its own, turned off for the whole app-server: shell and exec
+ * tools, web search, apps, plugins, hooks (`~/.codex/hooks.json`), browser and computer use,
+ * images, sub-agents…
  */
-export const CODEX_LOCKDOWN_ARGS = [
+const CODEX_BASE_LOCKDOWN_ARGS = [
   'app-server',
   '-c',
   'web_search="disabled"',
@@ -56,16 +56,32 @@ export const CODEX_LOCKDOWN_ARGS = [
   '-c',
   'features.sleep_tool=false',
   '-c',
-  'features.multi_agent=false',
-  '-c',
-  'features.code_mode_host=false'
+  'features.multi_agent=false'
 ]
+
+/**
+ * The read-only app-server: Zak's assistant only reads what Zak puts in the prompt and writes
+ * text (no dynamic tool either).
+ */
+export const CODEX_LOCKDOWN_ARGS = [...CODEX_BASE_LOCKDOWN_ARGS, '-c', 'features.code_mode_host=false']
+
+/**
+ * The « Contrôler l'onglet » app-server, started only when the user turns it on: the same
+ * lockdown (shell, exec, MCP, hooks, apps, plugins, browser_use, computer_use and web search stay
+ * off), with Codex's code mode left on so that it can call the six browser tools Zak registers in
+ * the thread (`dynamicTools`), which Zak runs itself on the one tab it locked. Code mode is
+ * Codex's own sandboxed JavaScript `exec` (no file, process or network access of its own): any
+ * other tool item still stops the turn, and Zak answers no other server request.
+ */
+export const CODEX_CONTROL_LOCKDOWN_ARGS = [...CODEX_BASE_LOCKDOWN_ARGS]
 
 /**
  * The items a turn of Zak's assistant may hold: the question, the answer, the model's reasoning
  * (and the summary Codex makes of a long context). Anything else is a tool: the turn is stopped.
  */
 const ALLOWED_ITEMS = new Set(['userMessage', 'agentMessage', 'reasoning', 'contextCompaction'])
+/** A control turn may also call the browser tools Zak registered (and nothing else). */
+const ALLOWED_CONTROL_ITEMS = new Set([...ALLOWED_ITEMS, 'dynamicToolCall'])
 
 /** How a Codex account that is not a ChatGPT subscription is shown. */
 const OTHER_ACCOUNTS: Record<string, () => string> = {
@@ -75,7 +91,10 @@ const OTHER_ACCOUNTS: Record<string, () => string> = {
 }
 
 type Json = Record<string, unknown>
-type NotificationListener = (method: string, params: Json) => void
+type ServerKind = 'read' | 'control'
+type NotificationListener = (method: string, params: Json, source: Server) => void
+/** Answers one `item/tool/call` request of the control server (its JSON-RPC id, its params). */
+type ToolCallHandler = (id: string | number, params: Json) => void
 
 interface Pending {
   resolve(value: unknown): void
@@ -84,6 +103,7 @@ interface Pending {
 }
 
 interface Server {
+  kind: ServerKind
   child: ChildProcess
   pending: Map<number, Pending>
   ready: Promise<void>
@@ -109,10 +129,12 @@ class CodexRpcError extends AiStreamError {
 /**
  * ChatGPT (Plus / Pro…) through the user's own Codex CLI: one `codex app-server` kept warm in the
  * background (JSON-RPC over stdio, one JSON object per line), started on the first call and again
- * after a crash. Each question is an ephemeral, read-only thread that cannot run anything: no
- * tool, hook or MCP server is turned on (CODEX_LOCKDOWN_ARGS, the user's MCP servers disabled in
- * the thread), no approval is ever granted, and a turn that starts a tool anyway is stopped. The sign-in is OpenAI's own page, opened in a Zak tab; the tokens stay
- * in Codex's files and never reach Zak.
+ * after a crash. « Contrôler l'onglet » uses a second one (CODEX_CONTROL_LOCKDOWN_ARGS), started
+ * only when turned on (and stopped on sign-out or another sign-in), whose threads may call Zak's
+ * browser tools. Each question is an ephemeral, read-only thread: no shell, hook or MCP server is
+ * turned on (the user's MCP servers disabled in the thread), no approval is ever granted, and a
+ * turn that starts any other tool is stopped. The sign-in is OpenAI's own page, opened in a Zak
+ * tab; the tokens stay in Codex's files and never reach Zak.
  */
 export function createCodexAdapter(options: CodexAdapterOptions = {}): AiSubscriptionAdapter {
   const spawn = options.spawn ?? nodeSpawn
@@ -124,7 +146,10 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): AiSubscri
   const cwd = (): string => (sandbox ??= ensureSandboxDir(options.sandboxDir))
   const listeners = new Set<NotificationListener>()
   const authListeners = new Set<() => void>()
-  let server: Server | null = null
+  /** The read-only server, and the control one (started only for « Contrôler l'onglet »). */
+  const servers: Record<ServerKind, Server | null> = { read: null, control: null }
+  /** The running control turns, by thread: the only ones whose tool calls Zak answers. */
+  const toolHandlers = new Map<string, ToolCallHandler>()
   let nextId = 1
   let loggingIn = false
   let loginId: string | null = null
@@ -133,15 +158,17 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): AiSubscri
     for (const listener of [...authListeners]) listener()
   }
 
-  const notify = (method: string, params: Json): void => {
+  const notify = (method: string, params: Json, source: Server): void => {
     if (method === 'account/login/completed') {
       if (!loginId || params['loginId'] === null || params['loginId'] === undefined || params['loginId'] === loginId) {
         loggingIn = false
         loginId = null
       }
+      // Another account signed in: the control server must not keep the old one's session.
+      if (source.kind !== 'control') stopServer('control')
       authChanged()
     } else if (method === 'account/updated') authChanged()
-    for (const listener of [...listeners]) listener(method, params)
+    for (const listener of [...listeners]) listener(method, params, source)
   }
 
   function write(target: Server, message: Json): void {
@@ -170,13 +197,13 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): AiSubscri
   function stopped(target: Server, reason: string): void {
     if (!target.alive) return
     target.alive = false
-    if (server === target) server = null
+    if (servers[target.kind] === target) servers[target.kind] = null
     for (const { reject, timer } of target.pending.values()) {
       clearTimeout(timer)
       reject(new AiStreamError(reason))
     }
     target.pending.clear()
-    for (const listener of [...listeners]) listener(EXIT, { reason })
+    for (const listener of [...listeners]) listener(EXIT, { reason }, target)
     if (loggingIn) {
       loggingIn = false
       loginId = null
@@ -195,16 +222,17 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): AiSubscri
     if (!isRecord(message)) return
     const { id, method } = message
     if (typeof method === 'string') {
-      // A request from the server (approvals, tools…): Zak grants nothing.
+      const params = isRecord(message['params']) ? message['params'] : {}
       if (id !== undefined && id !== null) {
-        try {
-          write(target, { id, error: { code: -32601, message: 'Not supported by Zak.' } })
-        } catch {
-          // The server is gone: nothing to answer.
-        }
+        // A call of one of Zak's browser tools, in a running control turn: that turn answers it.
+        const handler =
+          target.kind === 'control' && method === 'item/tool/call' && typeof params['threadId'] === 'string' ? toolHandlers.get(params['threadId']) : undefined
+        if (handler && (typeof id === 'string' || typeof id === 'number')) return handler(id, params)
+        // Any other request from the server (approvals, other tools…): Zak grants nothing.
+        refuse(target, id)
         return
       }
-      notify(method, isRecord(message['params']) ? message['params'] : {})
+      notify(method, params, target)
       return
     }
     if (typeof id !== 'number') return
@@ -218,19 +246,41 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): AiSubscri
     } else pending.resolve(message['result'])
   }
 
-  function start(): Server {
-    if (server?.alive) return server
+  /** Stops one of the two servers (the next call that needs it starts a fresh one). */
+  function stopServer(kind: ServerKind): void {
+    const target = servers[kind]
+    if (!target) return
+    stopped(target, 'Codex stopped.')
+    target.child.stdin?.end()
+    target.child.kill('SIGTERM')
+    const force = setTimeout(() => {
+      if (target.child.exitCode === null && target.child.signalCode === null) target.child.kill('SIGKILL')
+    }, 2_000)
+    force.unref?.()
+  }
+
+  function refuse(target: Server, id: unknown): void {
+    try {
+      write(target, { id, error: { code: -32601, message: 'Not supported by Zak.' } })
+    } catch {
+      // The server is gone: nothing to answer.
+    }
+  }
+
+  function start(kind: ServerKind = 'read'): Server {
+    const running = servers[kind]
+    if (running?.alive) return running
     const bin = resolveBin()
     if (!bin) throw new AiProviderError('config', t('Installe Codex CLI (`npm install -g @openai/codex`) puis connecte ton compte ChatGPT dans les réglages.'))
-    const launch = spawnCommand(bin, CODEX_LOCKDOWN_ARGS, options.platform)
+    const launch = spawnCommand(bin, kind === 'control' ? CODEX_CONTROL_LOCKDOWN_ARGS : CODEX_LOCKDOWN_ARGS, options.platform)
     const child = spawn(launch.command, launch.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...buildCliEnv(bin, options.env ?? process.env), ...launch.extraEnv },
       cwd: cwd(),
       windowsHide: true
     })
-    const target: Server = { child, pending: new Map(), ready: Promise.resolve(), alive: true }
-    server = target
+    const target: Server = { kind, child, pending: new Map(), ready: Promise.resolve(), alive: true }
+    servers[kind] = target
     let buffer = ''
     child.stdout?.setEncoding('utf8')
     child.stdout?.on('data', (chunk: string) => {
@@ -256,7 +306,11 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): AiSubscri
     child.on('error', () => stopped(target, 'Codex could not start.'))
     child.on('exit', () => stopped(target, 'Codex stopped unexpectedly.'))
     target.ready = (async () => {
-      await call(target, 'initialize', { clientInfo: { name: 'zak', title: 'Zak', version: options.clientVersion ?? '0.0.0' }, capabilities: null })
+      await call(target, 'initialize', {
+        clientInfo: { name: 'zak', title: 'Zak', version: options.clientVersion ?? '0.0.0' },
+        // `dynamicTools` are an experimental part of the protocol: only the control server asks for them.
+        capabilities: kind === 'control' ? { experimentalApi: true, requestAttestation: false } : null
+      })
       write(target, { method: 'initialized' })
     })()
     // A failed start leaves no half-initialized server behind.
@@ -269,8 +323,8 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): AiSubscri
     return target
   }
 
-  async function rpc<T>(method: string, params: unknown, timeoutMs?: number): Promise<T> {
-    const target = start()
+  async function rpc<T>(method: string, params: unknown, timeoutMs?: number, kind: ServerKind = 'read'): Promise<T> {
+    const target = start(kind)
     await target.ready
     return call<T>(target, method, params, timeoutMs)
   }
@@ -285,7 +339,7 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): AiSubscri
   }
 
   async function getAuthStatus(): Promise<AiSubscriptionStatus> {
-    if (!server?.alive && !resolveBin()) return missing()
+    if (!servers.read?.alive && !resolveBin()) return missing()
     const res = await rpc<{ account?: unknown }>('account/read', { refreshToken: false })
     const account = isRecord(res?.account) ? res.account : null
     const chatgpt = account?.['type'] === 'chatgpt'
@@ -302,9 +356,9 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): AiSubscri
    * The MCP servers of the user's Codex config (`~/.codex/config.toml`), to turn each one off in
    * Zak's threads. A server too old to answer `config/read` has none Zak can name.
    */
-  async function configuredMcpServers(): Promise<string[]> {
+  async function configuredMcpServers(kind: ServerKind): Promise<string[]> {
     try {
-      const res = await rpc<{ config?: unknown }>('config/read', { cwd: cwd() })
+      const res = await rpc<{ config?: unknown }>('config/read', { cwd: cwd() }, undefined, kind)
       const servers = isRecord(res) && isRecord(res.config) ? res.config['mcp_servers'] : null
       return isRecord(servers) ? Object.keys(servers) : []
     } catch (err) {
@@ -330,6 +384,8 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): AiSubscri
 
     async logout() {
       await rpc('account/logout', {})
+      // The control server signed in with that account: gone with it.
+      stopServer('control')
       loggingIn = false
       loginId = null
       const status = await getAuthStatus()
@@ -354,26 +410,37 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): AiSubscri
     async streamChat(request, { onDelta }, signal) {
       if (signal.aborted) return
       const { systemPrompt, userPrompt } = formatConversationForCli(request.messages)
-      const mcpServers = await configuredMcpServers()
+      // « Contrôler l'onglet »: the control server, with Zak's browser tools registered in the thread.
+      const tools: AiToolRuntime | null = request.tools && request.tools.tools.length > 0 ? request.tools : null
+      const kind: ServerKind = tools ? 'control' : 'read'
+      const mcpServers = await configuredMcpServers(kind)
       // `on-request`: anything that would need an approval asks for it, and Zak refuses every ask
       // (`never` would let the model run commands without asking).
-      const thread = await rpc<{ thread?: { id?: unknown } }>('thread/start', {
-        model: request.model,
-        ephemeral: true,
-        approvalPolicy: 'on-request',
-        sandbox: 'read-only',
-        cwd: cwd(),
-        baseInstructions: systemPrompt,
-        ...(mcpServers.length > 0 ? { config: { mcp_servers: Object.fromEntries(mcpServers.map((name) => [name, { enabled: false }])) } } : {})
-      })
+      const thread = await rpc<{ thread?: { id?: unknown } }>(
+        'thread/start',
+        {
+          model: request.model,
+          ephemeral: true,
+          approvalPolicy: 'on-request',
+          sandbox: 'read-only',
+          cwd: cwd(),
+          baseInstructions: systemPrompt,
+          ...(mcpServers.length > 0 ? { config: { mcp_servers: Object.fromEntries(mcpServers.map((name) => [name, { enabled: false }])) } } : {}),
+          ...(tools ? { dynamicTools: tools.tools.map((tool) => ({ type: 'function', name: tool.name, description: tool.description, inputSchema: tool.inputSchema })) } : {})
+        },
+        undefined,
+        kind
+      )
       const threadId = thread?.thread?.id
       if (typeof threadId !== 'string') throw new AiStreamError('Codex did not start a conversation.')
-      const target = server
+      const target = servers[kind]
+      const call = <T>(method: string, params: unknown): Promise<T> => rpc<T>(method, params, undefined, kind)
       // Stopped while the thread was starting: no turn at all.
       if (signal.aborted) {
-        void rpc('thread/unsubscribe', { threadId }).catch(() => {})
+        void call('thread/unsubscribe', { threadId }).catch(() => {})
         return
       }
+      const allowedItems = tools ? ALLOWED_CONTROL_ITEMS : ALLOWED_ITEMS
       await new Promise<void>((resolve, reject) => {
         let turnId: string | null = null
         let done = false
@@ -381,12 +448,16 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): AiSubscri
         let messageItem: string | null = null
         let wroteText = false
         let watchdog: ReturnType<typeof setTimeout> | null = null
+        /** Tool calls being run (or waiting for the user's « Autoriser »): the watchdog waits too. */
+        let toolsRunning = 0
         const interrupt = (): void => {
-          if (turnId) void rpc('turn/interrupt', { threadId, turnId }).catch(() => {})
+          if (turnId) void call('turn/interrupt', { threadId, turnId }).catch(() => {})
         }
         /** Silence for too long (a stuck server, a lost turn): the answer is given up. */
         const arm = (): void => {
           if (watchdog) clearTimeout(watchdog)
+          watchdog = null
+          if (toolsRunning > 0) return
           watchdog = setTimeout(() => {
             interrupt()
             finish(new AiStreamError('Codex stopped answering.'))
@@ -397,9 +468,10 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): AiSubscri
           done = true
           if (watchdog) clearTimeout(watchdog)
           listeners.delete(listener)
+          if (toolHandlers.get(threadId) === onToolCall) toolHandlers.delete(threadId)
           signal.removeEventListener('abort', onAbort)
           // The thread is not needed any more: the server can forget it.
-          if (target?.alive) void rpc('thread/unsubscribe', { threadId }).catch(() => {})
+          if (target?.alive) void call('thread/unsubscribe', { threadId }).catch(() => {})
           if (err) reject(err)
           else resolve()
         }
@@ -407,8 +479,33 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): AiSubscri
           interrupt()
           finish()
         }
+        /** One of Zak's browser tools, called by the model: run by Zak, its result sent back. */
+        const onToolCall: ToolCallHandler = (id, params) => {
+          const name = typeof params['tool'] === 'string' ? params['tool'] : ''
+          // Only this turn's calls (once its id is known): never one of an older turn of the thread.
+          const otherTurn = turnId !== null && params['turnId'] !== turnId
+          if (!tools || done || target === null || otherTurn || !tools.tools.some((tool) => tool.name === name)) {
+            if (target) refuse(target, id)
+            return
+          }
+          toolsRunning++
+          arm()
+          void tools
+            .call(name, params['arguments'], signal)
+            .catch(() => ({ success: false, text: 'The tool failed.' }))
+            .then((result) => {
+              toolsRunning--
+              try {
+                write(target, { id, result: { success: result.success, contentItems: [{ type: 'inputText', text: result.text }] } })
+              } catch {
+                // The server is gone: the turn ends with it.
+              }
+              if (!done) arm()
+            })
+        }
         // Listening before the turn starts: its first pieces are never missed.
-        const listener: NotificationListener = (method, params) => {
+        const listener: NotificationListener = (method, params, source) => {
+          if (source !== target) return
           if (method === EXIT) return finish(new AiStreamError(String(params['reason'] ?? 'Codex stopped.')))
           if (params['threadId'] !== threadId || done) return
           arm()
@@ -417,8 +514,9 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): AiSubscri
             case 'item/started':
             case 'item/completed': {
               const item = isRecord(params['item']) ? params['item'] : {}
-              if (!ALLOWED_ITEMS.has(String(item['type']))) {
-                // A tool call (command, file, MCP, web…): Zak's assistant only writes text.
+              if (!allowedItems.has(String(item['type']))) {
+                // A tool call (command, file, MCP, web…): Zak's assistant only writes text (and, in
+                // control mode, calls Zak's own browser tools).
                 if (!turnId && typeof params['turnId'] === 'string') turnId = params['turnId']
                 interrupt()
                 finish(new AiStreamError('Codex tried to use a tool; Zak’s assistant only answers with text.'))
@@ -456,9 +554,10 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): AiSubscri
           }
         }
         listeners.add(listener)
+        if (tools) toolHandlers.set(threadId, onToolCall)
         signal.addEventListener('abort', onAbort, { once: true })
         arm()
-        rpc<{ turn?: { id?: unknown } }>('turn/start', {
+        call<{ turn?: { id?: unknown } }>('turn/start', {
           threadId,
           model: request.model,
           input: [{ type: 'text', text: userPrompt, text_elements: [] }]
@@ -474,15 +573,8 @@ export function createCodexAdapter(options: CodexAdapterOptions = {}): AiSubscri
     },
 
     dispose() {
-      const target = server
-      if (!target) return
-      stopped(target, 'Codex stopped.')
-      target.child.stdin?.end()
-      target.child.kill('SIGTERM')
-      const force = setTimeout(() => {
-        if (target.child.exitCode === null && target.child.signalCode === null) target.child.kill('SIGKILL')
-      }, 2_000)
-      force.unref?.()
+      stopServer('read')
+      stopServer('control')
     }
   }
 }

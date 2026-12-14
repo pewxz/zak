@@ -110,7 +110,9 @@ const MIGRATIONS: string[] = [
    CREATE INDEX ai_conversations_updated ON ai_conversations(updated_at DESC);`,
   // 14 — an AI key is bound to the origin it was saved for (Ollama / custom server): moved to
   // another address, it is not sent there.
-  `ALTER TABLE ai_provider_keys ADD COLUMN base_origin TEXT;`
+  `ALTER TABLE ai_provider_keys ADD COLUMN base_origin TEXT;`,
+  // 15 — « Contrôler l'onglet »: the steps the assistant took in the tab for an answer (JSON).
+  `ALTER TABLE ai_messages ADD COLUMN actions TEXT;`
 ]
 
 export function openDatabase(dir: string): Db {

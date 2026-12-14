@@ -114,6 +114,24 @@ All three checks must pass before you finish.
   only in private windows), explicit active-tab sharing toggle, `@` mention multi-tab autocomplete,
   isolated-world page extraction (`AI_EXTRACT_WORLD_ID = 2005`, hidden elements skipped, internal
   pages blocked), and per-request nonce prompt-injection fencing.
+  **Control tab** (« Contrôler l’onglet », composer toggle, off by default, per window, never saved;
+  ChatGPT / Codex only): a second warm `codex app-server` (`CODEX_CONTROL_LOCKDOWN_ARGS`: shell,
+  exec, MCP, hooks, apps, plugins, browser_use, computer_use and web search stay disabled; only
+  Codex's code mode, its sandboxed JS `exec`, stays on to call tools, plus `experimentalApi`; stopped
+  on logout / new login) registers Zak's six browser `dynamicTools`
+  (`page_snapshot/click/type/scroll/navigate/back`, `src/main/ai/tabControl.ts`) and answers only
+  `item/tool/call` requests of the running control turn (thread + turn id) for those names
+  (`-32601` otherwise), one at a time (FIFO queue). Inspected elements are pinned under a one-shot
+  token and that exact element is clicked / typed into. The tab shown at turn start is locked; each
+  step re-checks the window toggle is still on, the tab is shown, http(s), not the Chrome Web Store,
+  and still on the approved origin (leaving it asks « Continuer sur ce site ? » before anything is
+  read); ≤ 20 steps per answer; refs live in isolated world 2005; real clicks via `sendInputEvent`
+  (never into an iframe/object/embed); risky steps (send/delete/pay/publish/share/grant/install/
+  sign-out labels in all six UI languages, judged on visible text + aria-label + title + value;
+  risky URL paths like `/logout`; form submits; other origins) wait for the sidebar's Allow/Deny card
+  (`ai:confirmAction`); password, card and one-time-code fields are never typed into or read. The
+  initial snapshot goes in the prompt; steps show as chips (`actions`, `ai_messages.actions`; a step
+  left `running` is stored as failed).
 - Automatic release notes (`src/main/updates/Updater.ts`, `src/shared/updates.ts`, `zak://updates`):
   bundles `release-notes/*.md` via `virtual:release-notes` for offline fallback and previous-version
   history, merges with GitHub Releases, opens `zak://updates/?updated=1` automatically once per

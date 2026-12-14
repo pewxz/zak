@@ -253,6 +253,10 @@ export interface InvokeChannels {
   'ai:sendMessage': { args: [input: AiSendMessageInput]; result: { conversationId: string; userMessageId: string; assistantMessageId: string } }
   /** Stops this window's answer (what was written stays, « cancelled »). */
   'ai:cancel': { args: []; result: void }
+  /** « Contrôler l'onglet » of this window, on or off (never saved). */
+  'ai:setControlTab': { args: [enabled: boolean]; result: AiSidebarState }
+  /** The user's answer to `pendingConfirmation`. */
+  'ai:confirmAction': { args: [confirmationId: string, allow: boolean]; result: void }
 }
 
 /** renderer → main, fire-and-forget (ipcRenderer.send / ipcMain.on). */
@@ -409,7 +413,9 @@ export const INVOKE_CHANNELS = [
   'ai:deleteConversation',
   'ai:clearHistory',
   'ai:sendMessage',
-  'ai:cancel'
+  'ai:cancel',
+  'ai:setControlTab',
+  'ai:confirmAction'
 ] as const satisfies readonly InvokeChannel[]
 
 export const SEND_CHANNELS = ['layout:update', 'downloads:drag', 'tools:screenshotDrag', 'miniplayer:move', 'record:chunk'] as const satisfies readonly SendChannel[]
